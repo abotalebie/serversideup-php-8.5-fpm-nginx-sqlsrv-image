@@ -1,6 +1,7 @@
 name: Publish PHP base image
 
 on:
+  pull_request:
   push:
     branches:
       - main
@@ -22,7 +23,21 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Build local reusable image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: php-base:tested
+          build-args: PHP_UPSTREAM_IMAGE=serversideup/php:8.5-fpm-nginx
+
+      - name: Verify PHP, extensions and Composer before publishing
+        run: |
+          docker run --rm --entrypoint php php-base:tested -r 'if (PHP_MAJOR_VERSION !== 8 || PHP_MINOR_VERSION !== 5) exit(1); foreach (["intl", "pdo_pgsql", "pdo_sqlsrv", "sqlsrv", "ftp", "gd", "bcmath", "zip", "mbstring", "curl", "xml", "openssl"] as $ext) { if (!extension_loaded($ext)) { fwrite(STDERR, "Missing extension: $ext\n"); exit(1); } } echo "All required PHP extensions are loaded\n";'
+          docker run --rm --entrypoint composer php-base:tested --version
+          test "$(docker run --rm --entrypoint id php-base:tested -un)" = www-data
       - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -30,18 +45,24 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract image metadata
+        if: github.event_name != 'pull_request'
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=8.5,enable={{is_default_branch}}
+            type=raw,value=8.5-intl,enable={{is_default_branch}}
+            type=sha,format=long
             type=ref,event=tag
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+      - name: Push the tested image without rebuilding
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag php-base:tested "$tag"
+            docker push "$tag"
+          done <<< "$IMAGE_TAGS"
